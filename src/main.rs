@@ -6,14 +6,24 @@ mod mpris;
 mod ui;
 
 use anyhow::Result;
+use async_channel::Receiver;
 use gstreamer as gst;
 use gtk4::prelude::*;
+use gtk4::{Align, Orientation};
 use libadwaita as adw;
+use std::cell::RefCell;
 use std::env;
+use std::fs;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
 
+use crate::audio::player::Player;
+use crate::audio::PlayerEvent;
 use crate::library::database;
+use crate::library::metadata;
 use crate::library::scanner::{self, ScanEvent};
+use crate::library::{Track, TrackId};
 
 const APP_ID: &str = "com.dbmusic.App";
 
@@ -28,13 +38,193 @@ fn main() -> Result<()> {
 
     let app = adw::Application::builder().application_id(APP_ID).build();
     app.connect_activate(|app| {
-        let window = ui::window::build(app);
+        let window = match env::var_os("DBMUSIC_DEBUG_TRACK") {
+            Some(track_path) => build_debug_player_window(app, PathBuf::from(track_path)),
+            None => ui::window::build(app),
+        };
         window.present();
     });
 
     app.run();
 
     Ok(())
+}
+
+fn build_debug_player_window(
+    app: &adw::Application,
+    track_path: PathBuf,
+) -> adw::ApplicationWindow {
+    let (event_tx, event_rx) = async_channel::unbounded();
+    let player = match Player::new(event_tx) {
+        Ok(player) => Some(Rc::new(RefCell::new(player))),
+        Err(error) => {
+            eprintln!("Failed to initialize player: {error}");
+            None
+        }
+    };
+    let track = match debug_track_from_path(track_path) {
+        Ok(track) => Some(Rc::new(track)),
+        Err(error) => {
+            eprintln!("Failed to prepare debug track: {error}");
+            None
+        }
+    };
+
+    drain_player_events(event_rx);
+
+    let content = gtk4::Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(12)
+        .margin_top(24)
+        .margin_bottom(24)
+        .margin_start(24)
+        .margin_end(24)
+        .valign(Align::Center)
+        .halign(Align::Center)
+        .build();
+
+    let status_page = adw::StatusPage::builder()
+        .title("dbmusic")
+        .description("Milestone 3 debug player")
+        .icon_name("audio-x-generic-symbolic")
+        .build();
+    content.append(&status_page);
+
+    let controls = gtk4::Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(8)
+        .halign(Align::Center)
+        .build();
+
+    let play = gtk4::Button::with_label("Play Track");
+    let pause = gtk4::Button::with_label("Pause");
+    let resume = gtk4::Button::with_label("Resume");
+    let stop = gtk4::Button::with_label("Stop");
+    let seek = gtk4::Button::with_label("+10s");
+    let quieter = gtk4::Button::with_label("Vol -");
+    let louder = gtk4::Button::with_label("Vol +");
+
+    for button in [&play, &pause, &resume, &stop, &seek, &quieter, &louder] {
+        controls.append(button);
+    }
+    content.append(&controls);
+
+    let volume = Rc::new(RefCell::new(0.8));
+
+    if let (Some(player), Some(track)) = (player.clone(), track.clone()) {
+        play.connect_clicked(move |_| {
+            if let Err(error) = player.borrow_mut().play_track(&track) {
+                eprintln!("Play failed: {error}");
+            }
+        });
+    }
+
+    if let Some(player) = player.clone() {
+        pause.connect_clicked(move |_| player.borrow().pause());
+    }
+
+    if let Some(player) = player.clone() {
+        resume.connect_clicked(move |_| player.borrow().play());
+    }
+
+    if let Some(player) = player.clone() {
+        stop.connect_clicked(move |_| player.borrow().stop());
+    }
+
+    if let Some(player) = player.clone() {
+        seek.connect_clicked(move |_| {
+            let next = player
+                .borrow()
+                .position()
+                .unwrap_or_default()
+                .saturating_add(Duration::from_secs(10));
+            if let Err(error) = player.borrow().seek(next) {
+                eprintln!("Seek failed: {error}");
+            }
+        });
+    }
+
+    if let Some(player) = player.clone() {
+        let volume = volume.clone();
+        quieter.connect_clicked(move |_| {
+            let mut value = volume.borrow_mut();
+            *value = (*value - 0.1_f64).clamp(0.0, 1.0);
+            player.borrow().set_volume(*value);
+            println!("Volume: {:.1}", *value);
+        });
+    }
+
+    if let Some(player) = player {
+        louder.connect_clicked(move |_| {
+            let mut value = volume.borrow_mut();
+            *value = (*value + 0.1_f64).clamp(0.0, 1.0);
+            player.borrow().set_volume(*value);
+            println!("Volume: {:.1}", *value);
+        });
+    }
+
+    adw::ApplicationWindow::builder()
+        .application(app)
+        .title("dbmusic")
+        .default_width(1000)
+        .default_height(700)
+        .content(&content)
+        .build()
+}
+
+fn drain_player_events(event_rx: Receiver<PlayerEvent>) {
+    gtk4::glib::spawn_future_local(async move {
+        while let Ok(event) = event_rx.recv().await {
+            match event {
+                PlayerEvent::StateChanged(state) => {
+                    println!("PlayerEvent::StateChanged({state:?})")
+                }
+                PlayerEvent::PositionChanged(position) => {
+                    println!(
+                        "PlayerEvent::PositionChanged({:.1}s)",
+                        position.as_secs_f64()
+                    );
+                }
+                PlayerEvent::TrackEnded => println!("PlayerEvent::TrackEnded"),
+                PlayerEvent::Error(error) => eprintln!("PlayerEvent::Error({error})"),
+            }
+        }
+    });
+}
+
+fn debug_track_from_path(path: PathBuf) -> Result<Track> {
+    let file_metadata = fs::metadata(&path)?;
+    let tag_metadata = metadata::extract(&path)?;
+    let file_size = i64::try_from(file_metadata.len()).unwrap_or(i64::MAX);
+    let last_modified = file_metadata
+        .modified()
+        .ok()
+        .and_then(|mtime| mtime.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+        .unwrap_or_default();
+
+    Ok(Track {
+        id: TrackId(1),
+        path,
+        folder_id: 1,
+        title: tag_metadata.title,
+        artist_id: None,
+        album_id: None,
+        genre: tag_metadata.genre,
+        year: tag_metadata.year,
+        track_number: tag_metadata.track_number,
+        disc_number: tag_metadata.disc_number,
+        composer: tag_metadata.composer,
+        duration_ms: tag_metadata.duration_ms,
+        format: tag_metadata.format,
+        file_size,
+        replaygain_track_gain: tag_metadata.replaygain_track_gain,
+        replaygain_track_peak: tag_metadata.replaygain_track_peak,
+        replaygain_album_gain: tag_metadata.replaygain_album_gain,
+        replaygain_album_peak: tag_metadata.replaygain_album_peak,
+        artwork_id: None,
+        last_modified,
+    })
 }
 
 fn run_headless_scan(scan_dir: PathBuf) -> Result<()> {
