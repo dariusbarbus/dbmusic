@@ -14,11 +14,12 @@ use libadwaita as adw;
 use std::cell::RefCell;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
 use crate::audio::player::Player;
+use crate::audio::queue::{Queue, RepeatMode};
 use crate::audio::PlayerEvent;
 use crate::library::database;
 use crate::library::metadata;
@@ -38,9 +39,13 @@ fn main() -> Result<()> {
 
     let app = adw::Application::builder().application_id(APP_ID).build();
     app.connect_activate(|app| {
-        let window = match env::var_os("DBMUSIC_DEBUG_TRACK") {
-            Some(track_path) => build_debug_player_window(app, PathBuf::from(track_path)),
-            None => ui::window::build(app),
+        let window = match debug_track_paths() {
+            Ok(Some(track_paths)) => build_debug_player_window(app, track_paths),
+            Ok(None) => ui::window::build(app),
+            Err(error) => {
+                eprintln!("Failed to prepare debug tracks: {error}");
+                ui::window::build(app)
+            }
         };
         window.present();
     });
@@ -52,7 +57,7 @@ fn main() -> Result<()> {
 
 fn build_debug_player_window(
     app: &adw::Application,
-    track_path: PathBuf,
+    track_paths: Vec<PathBuf>,
 ) -> adw::ApplicationWindow {
     let (event_tx, event_rx) = async_channel::unbounded();
     let player = match Player::new(event_tx) {
@@ -62,15 +67,10 @@ fn build_debug_player_window(
             None
         }
     };
-    let track = match debug_track_from_path(track_path) {
-        Ok(track) => Some(Rc::new(track)),
-        Err(error) => {
-            eprintln!("Failed to prepare debug track: {error}");
-            None
-        }
-    };
+    let tracks = Rc::new(debug_tracks_from_paths(track_paths));
+    let queue = Rc::new(RefCell::new(Queue::default()));
 
-    drain_player_events(event_rx);
+    drain_player_events(event_rx, player.clone(), queue.clone(), tracks.clone());
 
     let content = gtk4::Box::builder()
         .orientation(Orientation::Vertical)
@@ -85,7 +85,7 @@ fn build_debug_player_window(
 
     let status_page = adw::StatusPage::builder()
         .title("dbmusic")
-        .description("Milestone 3 debug player")
+        .description("Milestone 4 debug queue player")
         .icon_name("audio-x-generic-symbolic")
         .build();
     content.append(&status_page);
@@ -100,21 +100,45 @@ fn build_debug_player_window(
     let pause = gtk4::Button::with_label("Pause");
     let resume = gtk4::Button::with_label("Resume");
     let stop = gtk4::Button::with_label("Stop");
+    let previous = gtk4::Button::with_label("Previous");
+    let next = gtk4::Button::with_label("Next");
     let seek = gtk4::Button::with_label("+10s");
     let quieter = gtk4::Button::with_label("Vol -");
     let louder = gtk4::Button::with_label("Vol +");
+    let shuffle = gtk4::Button::with_label("Shuffle");
+    let repeat = gtk4::Button::with_label("Repeat");
 
-    for button in [&play, &pause, &resume, &stop, &seek, &quieter, &louder] {
+    for button in [
+        &play, &pause, &resume, &stop, &previous, &next, &seek, &quieter, &louder, &shuffle,
+        &repeat,
+    ] {
         controls.append(button);
     }
     content.append(&controls);
 
     let volume = Rc::new(RefCell::new(0.8));
 
-    if let (Some(player), Some(track)) = (player.clone(), track.clone()) {
+    if let Some(player) = player.clone() {
+        let queue = queue.clone();
+        let tracks = tracks.clone();
         play.connect_clicked(move |_| {
-            if let Err(error) = player.borrow_mut().play_track(&track) {
-                eprintln!("Play failed: {error}");
+            if tracks.is_empty() {
+                eprintln!("No debug tracks loaded");
+                return;
+            }
+
+            queue
+                .borrow_mut()
+                .set_tracks(tracks.iter().map(|track| track.id).collect());
+            if let Some(track) = queue
+                .borrow()
+                .current()
+                .and_then(|id| find_track(&tracks, id))
+            {
+                println!("Now playing: {}", track.path.display());
+                if let Err(error) = player.borrow_mut().play_track(track) {
+                    eprintln!("Play failed: {error}");
+                }
             }
         });
     }
@@ -129,6 +153,22 @@ fn build_debug_player_window(
 
     if let Some(player) = player.clone() {
         stop.connect_clicked(move |_| player.borrow().stop());
+    }
+
+    if let Some(player) = player.clone() {
+        let queue = queue.clone();
+        let tracks = tracks.clone();
+        previous.connect_clicked(move |_| {
+            play_queue_track(&player, &queue, &tracks, Queue::previous);
+        });
+    }
+
+    if let Some(player) = player.clone() {
+        let queue = queue.clone();
+        let tracks = tracks.clone();
+        next.connect_clicked(move |_| {
+            play_queue_track(&player, &queue, &tracks, Queue::advance);
+        });
     }
 
     if let Some(player) = player.clone() {
@@ -163,6 +203,30 @@ fn build_debug_player_window(
         });
     }
 
+    {
+        let queue = queue.clone();
+        shuffle.connect_clicked(move |_| {
+            let mut queue = queue.borrow_mut();
+            let next = !queue.is_shuffle();
+            queue.set_shuffle(next);
+            println!("Shuffle: {next}; current={:?}", queue.current());
+        });
+    }
+
+    {
+        let queue = queue.clone();
+        repeat.connect_clicked(move |_| {
+            let mut queue = queue.borrow_mut();
+            let next = match queue.repeat() {
+                RepeatMode::Off => RepeatMode::Track,
+                RepeatMode::Track => RepeatMode::Queue,
+                RepeatMode::Queue => RepeatMode::Off,
+            };
+            queue.set_repeat(next);
+            println!("Repeat: {next:?}");
+        });
+    }
+
     adw::ApplicationWindow::builder()
         .application(app)
         .title("dbmusic")
@@ -172,7 +236,12 @@ fn build_debug_player_window(
         .build()
 }
 
-fn drain_player_events(event_rx: Receiver<PlayerEvent>) {
+fn drain_player_events(
+    event_rx: Receiver<PlayerEvent>,
+    player: Option<Rc<RefCell<Player>>>,
+    queue: Rc<RefCell<Queue>>,
+    tracks: Rc<Vec<Track>>,
+) {
     gtk4::glib::spawn_future_local(async move {
         while let Ok(event) = event_rx.recv().await {
             match event {
@@ -186,13 +255,85 @@ fn drain_player_events(event_rx: Receiver<PlayerEvent>) {
                     );
                 }
                 PlayerEvent::TrackEnded => println!("PlayerEvent::TrackEnded"),
-                PlayerEvent::Error(error) => eprintln!("PlayerEvent::Error({error})"),
+                PlayerEvent::Error(ref error) => eprintln!("PlayerEvent::Error({error})"),
+            }
+
+            if event == PlayerEvent::TrackEnded {
+                if let Some(player) = player.as_ref() {
+                    play_queue_track(player, &queue, &tracks, Queue::advance);
+                }
             }
         }
     });
 }
 
-fn debug_track_from_path(path: PathBuf) -> Result<Track> {
+fn play_queue_track(
+    player: &Rc<RefCell<Player>>,
+    queue: &Rc<RefCell<Queue>>,
+    tracks: &Rc<Vec<Track>>,
+    navigation: fn(&mut Queue) -> Option<TrackId>,
+) {
+    let next = {
+        let mut queue = queue.borrow_mut();
+        navigation(&mut queue)
+    };
+
+    match next.and_then(|id| find_track(tracks, id)) {
+        Some(track) => {
+            println!("Now playing: {}", track.path.display());
+            if let Err(error) = player.borrow_mut().play_track(track) {
+                eprintln!("Play failed: {error}");
+            }
+        }
+        None => {
+            println!("Queue ended");
+            player.borrow().stop();
+        }
+    }
+}
+
+fn find_track(tracks: &[Track], id: TrackId) -> Option<&Track> {
+    tracks.iter().find(|track| track.id == id)
+}
+
+fn debug_track_paths() -> Result<Option<Vec<PathBuf>>> {
+    if let Some(queue_dir) = env::var_os("DBMUSIC_DEBUG_QUEUE_DIR") {
+        let mut tracks = Vec::new();
+        for entry in fs::read_dir(queue_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_file() && is_debug_audio_file(&path) {
+                tracks.push(fs::canonicalize(path)?);
+            }
+        }
+        tracks.sort();
+        return Ok(Some(tracks));
+    }
+
+    Ok(env::var_os("DBMUSIC_DEBUG_TRACK")
+        .map(PathBuf::from)
+        .map(fs::canonicalize)
+        .transpose()?
+        .map(|path| vec![path]))
+}
+
+fn debug_tracks_from_paths(paths: Vec<PathBuf>) -> Vec<Track> {
+    paths
+        .into_iter()
+        .enumerate()
+        .filter_map(
+            |(index, path)| match debug_track_from_path(index as i64 + 1, path) {
+                Ok(track) => Some(track),
+                Err(error) => {
+                    eprintln!("Skipping debug track: {error}");
+                    None
+                }
+            },
+        )
+        .collect()
+}
+
+fn debug_track_from_path(id: i64, path: PathBuf) -> Result<Track> {
     let file_metadata = fs::metadata(&path)?;
     let tag_metadata = metadata::extract(&path)?;
     let file_size = i64::try_from(file_metadata.len()).unwrap_or(i64::MAX);
@@ -204,7 +345,7 @@ fn debug_track_from_path(path: PathBuf) -> Result<Track> {
         .unwrap_or_default();
 
     Ok(Track {
-        id: TrackId(1),
+        id: TrackId(id),
         path,
         folder_id: 1,
         title: tag_metadata.title,
@@ -225,6 +366,18 @@ fn debug_track_from_path(path: PathBuf) -> Result<Track> {
         artwork_id: None,
         last_modified,
     })
+}
+
+fn is_debug_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .map(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "flac" | "mp3" | "wav" | "ogg" | "oga" | "opus" | "m4a" | "aac"
+            )
+        })
+        .unwrap_or(false)
 }
 
 fn run_headless_scan(scan_dir: PathBuf) -> Result<()> {

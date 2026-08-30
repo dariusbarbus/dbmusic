@@ -24,6 +24,7 @@ impl Player {
 
     pub fn play_track(&mut self, track: &Track) -> Result<(), PlayerError> {
         let uri = track_uri(track)?;
+        set_state(self.pipeline.element(), gst::State::Ready)?;
         self.pipeline.element().set_property("uri", &uri);
         set_state(self.pipeline.element(), gst::State::Playing)
     }
