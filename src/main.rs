@@ -8,7 +8,6 @@ mod ui;
 use anyhow::Result;
 use gstreamer as gst;
 use gtk4::prelude::*;
-use gtk4::{Align, Orientation};
 use libadwaita as adw;
 use std::env;
 use std::path::PathBuf;
@@ -44,23 +43,33 @@ fn main() -> Result<()> {
         app::actions::register(app, state.clone());
         drain_app_player_events(state.clone(), player_rx);
 
+        if let Err(error) = state.borrow_mut().refresh_library_blocking() {
+            eprintln!("Failed to load library from DB: {error}");
+        }
+
+        let mut scan_rx = None;
+        let force_library_window = env::var_os("DBMUSIC_APP_SCAN_DIR").is_some();
+
         if let Some(track_paths) = debug_track_paths() {
             state.borrow_mut().load_debug_tracks(track_paths);
         } else if let Some(scan_dir) = env::var_os("DBMUSIC_APP_SCAN_DIR") {
             state.borrow_mut().start_scan(vec![PathBuf::from(scan_dir)]);
-            if let Some(scan_rx) = state.borrow_mut().take_scan_rx() {
-                drain_scan_events(scan_rx);
-            }
+            scan_rx = state.borrow_mut().take_scan_rx();
         } else {
             state.borrow_mut().start_configured_scan();
-            if let Some(scan_rx) = state.borrow_mut().take_scan_rx() {
-                drain_scan_events(scan_rx);
-            }
+            scan_rx = state.borrow_mut().take_scan_rx();
         }
 
-        let window = if state.borrow().has_debug_tracks() {
-            build_debug_player_window(app)
+        let window = if state.borrow().has_library_tracks() || force_library_window {
+            let (window, models) = ui::window::build_library(app, state.clone());
+            if let Some(scan_rx) = scan_rx {
+                drain_scan_events(state.clone(), scan_rx, Some(models));
+            }
+            window
         } else {
+            if let Some(scan_rx) = scan_rx {
+                drain_scan_events(state.clone(), scan_rx, None);
+            }
             ui::window::build(app)
         };
         window.present();
@@ -69,74 +78,6 @@ fn main() -> Result<()> {
     app.run();
 
     Ok(())
-}
-
-fn build_debug_player_window(app: &adw::Application) -> adw::ApplicationWindow {
-    let content = gtk4::Box::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(12)
-        .margin_top(24)
-        .margin_bottom(24)
-        .margin_start(24)
-        .margin_end(24)
-        .valign(Align::Center)
-        .halign(Align::Center)
-        .build();
-
-    let status_page = adw::StatusPage::builder()
-        .title("dbmusic")
-        .description("Milestone 5 action-driven debug player")
-        .icon_name("audio-x-generic-symbolic")
-        .build();
-    content.append(&status_page);
-
-    let controls = gtk4::Box::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(8)
-        .halign(Align::Center)
-        .build();
-
-    let play = gtk4::Button::with_label("Play/Pause");
-    let stop = gtk4::Button::with_label("Stop");
-    let previous = gtk4::Button::with_label("Previous");
-    let next = gtk4::Button::with_label("Next");
-    let seek = gtk4::Button::with_label("+10s");
-    let quieter = gtk4::Button::with_label("Vol -");
-    let louder = gtk4::Button::with_label("Vol +");
-    let shuffle = gtk4::Button::with_label("Shuffle");
-    let repeat = gtk4::Button::with_label("Repeat");
-
-    for button in [
-        &play, &stop, &previous, &next, &seek, &quieter, &louder, &shuffle, &repeat,
-    ] {
-        controls.append(button);
-    }
-    content.append(&controls);
-
-    connect_action_button(&play, app, "play_pause");
-    connect_action_button(&stop, app, "stop");
-    connect_action_button(&previous, app, "prev");
-    connect_action_button(&next, app, "next");
-    connect_action_button(&seek, app, "seek_forward");
-    connect_action_button(&quieter, app, "volume_down");
-    connect_action_button(&louder, app, "volume_up");
-    connect_action_button(&shuffle, app, "shuffle");
-    connect_action_button(&repeat, app, "repeat");
-
-    adw::ApplicationWindow::builder()
-        .application(app)
-        .title("dbmusic")
-        .default_width(1000)
-        .default_height(700)
-        .content(&content)
-        .build()
-}
-
-fn connect_action_button(button: &gtk4::Button, app: &adw::Application, action_name: &'static str) {
-    let app = app.clone();
-    button.connect_clicked(move |_| {
-        app.activate_action(action_name, None);
-    });
 }
 
 fn drain_app_player_events(
@@ -150,7 +91,11 @@ fn drain_app_player_events(
     });
 }
 
-fn drain_scan_events(event_rx: async_channel::Receiver<ScanEvent>) {
+fn drain_scan_events(
+    state: SharedAppState,
+    event_rx: async_channel::Receiver<ScanEvent>,
+    models: Option<ui::library_view::LibraryModels>,
+) {
     gtk4::glib::spawn_future_local(async move {
         while let Ok(event) = event_rx.recv().await {
             match event {
@@ -163,6 +108,11 @@ fn drain_scan_events(event_rx: async_channel::Receiver<ScanEvent>) {
                         "Scan done: total={}, processed={}, skipped={}, errors={}",
                         summary.total, summary.processed, summary.skipped, summary.errors
                     );
+                    if let Err(error) = state.borrow_mut().refresh_library_blocking() {
+                        eprintln!("Failed to refresh library after scan: {error}");
+                    } else if let Some(models) = models.as_ref() {
+                        models.refresh(&state.borrow().tracks_snapshot());
+                    }
                     break;
                 }
             }

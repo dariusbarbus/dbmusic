@@ -48,3 +48,11 @@ pub struct Track {
     pub artwork_id: Option<i64>,
     pub last_modified: i64,
 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackListItem {
+    pub track: Track,
+    pub artist_name: Option<String>,
+    pub album_title: Option<String>,
+    pub folder_path: PathBuf,
+}

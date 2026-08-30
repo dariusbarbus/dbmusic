@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::library::{Album, Artist, Track, TrackId};
+use crate::library::{Album, Artist, Track, TrackId, TrackListItem};
 
 const SCHEMA_VERSION: i32 = 1;
 
@@ -238,6 +238,41 @@ pub fn list_tracks(conn: &Connection) -> Result<Vec<Track>> {
 
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .context("failed to collect track rows")
+}
+
+pub fn list_track_items(conn: &Connection) -> Result<Vec<TrackListItem>> {
+    let mut statement = conn
+        .prepare(
+            "SELECT
+                t.id, t.path, t.folder_id, t.title, t.artist_id, t.album_id, t.genre, t.year,
+                t.track_number, t.disc_number, t.composer, t.duration_ms, t.format, t.file_size,
+                t.replaygain_track_gain, t.replaygain_track_peak,
+                t.replaygain_album_gain, t.replaygain_album_peak,
+                t.artwork_id, t.last_modified,
+                ar.name,
+                al.title,
+                f.path
+             FROM tracks t
+             LEFT JOIN artists ar ON ar.id = t.artist_id
+             LEFT JOIN albums al ON al.id = t.album_id
+             JOIN folders f ON f.id = t.folder_id
+             ORDER BY t.title COLLATE NOCASE, t.id",
+        )
+        .context("failed to prepare list_track_items statement")?;
+
+    let rows = statement
+        .query_map([], |row| {
+            Ok(TrackListItem {
+                track: map_track_row(row)?,
+                artist_name: row.get(20)?,
+                album_title: row.get(21)?,
+                folder_path: PathBuf::from(row.get::<_, String>(22)?),
+            })
+        })
+        .context("failed to query track items")?;
+
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("failed to collect track item rows")
 }
 
 pub fn list_albums(conn: &Connection) -> Result<Vec<Album>> {
@@ -572,6 +607,26 @@ mod tests {
             artwork_id: None,
             last_modified: 1_723_532_400,
         }
+    }
+
+    #[test]
+    fn list_track_items_includes_joined_display_metadata() {
+        let conn = setup_connection();
+        let folder_id = insert_folder(&conn, "/music");
+        let artist_id =
+            get_or_create_artist(&conn, "Test Artist").expect("artist upsert should succeed");
+        let album_id = get_or_create_album(&conn, "Test Album", Some(artist_id), Some(2024), None)
+            .expect("album upsert should succeed");
+        let track = sample_track(folder_id, artist_id, album_id);
+
+        upsert_track(&conn, &track).expect("track upsert should succeed");
+
+        let items = list_track_items(&conn).expect("list_track_items should succeed");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].track, track);
+        assert_eq!(items[0].artist_name.as_deref(), Some("Test Artist"));
+        assert_eq!(items[0].album_title.as_deref(), Some("Test Album"));
+        assert_eq!(items[0].folder_path, PathBuf::from("/music"));
     }
 
     #[test]
