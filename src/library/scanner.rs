@@ -60,6 +60,14 @@ fn run_scan(
     tx: async_channel::Sender<ScanEvent>,
 ) -> Result<(), ScanError> {
     let conn = database::open(&db_path)?;
+    scan_roots(&conn, roots, tx)
+}
+
+pub fn scan_roots(
+    conn: &rusqlite::Connection,
+    roots: Vec<PathBuf>,
+    tx: async_channel::Sender<ScanEvent>,
+) -> Result<(), ScanError> {
     let candidate_files = collect_candidate_files(&roots);
     let total = candidate_files.len();
     let mut done = 0usize;
