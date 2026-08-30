@@ -9,6 +9,13 @@ use crate::library::{Album, Artist, Track, TrackId};
 
 const SCHEMA_VERSION: i32 = 1;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackFileState {
+    pub id: i64,
+    pub file_size: i64,
+    pub last_modified: i64,
+}
+
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -54,6 +61,24 @@ pub fn get_or_create_artist(conn: &Connection, name: &str) -> Result<i64> {
         |row| row.get(0),
     )
     .context("failed to fetch artist id")
+}
+
+pub fn get_or_create_folder(conn: &Connection, path: &Path) -> Result<i64> {
+    let path = path_to_string(path);
+
+    conn.execute(
+        "INSERT INTO folders (path) VALUES (?1)
+         ON CONFLICT(path) DO NOTHING",
+        params![path],
+    )
+    .context("failed to upsert folder")?;
+
+    conn.query_row(
+        "SELECT id FROM folders WHERE path = ?1",
+        params![path],
+        |row| row.get(0),
+    )
+    .context("failed to fetch folder id")
 }
 
 pub fn get_or_create_album(
@@ -167,6 +192,31 @@ pub fn upsert_track(conn: &Connection, track: &Track) -> Result<()> {
 
     sync_track_fts(conn, track.id.0)?;
     Ok(())
+}
+
+pub fn track_file_state(conn: &Connection, path: &Path) -> Result<Option<TrackFileState>> {
+    conn.query_row(
+        "SELECT id, file_size, last_modified
+         FROM tracks
+         WHERE path = ?1",
+        params![path_to_string(path)],
+        |row| {
+            Ok(TrackFileState {
+                id: row.get(0)?,
+                file_size: row.get(1)?,
+                last_modified: row.get(2)?,
+            })
+        },
+    )
+    .optional()
+    .context("failed to fetch track file state")
+}
+
+pub fn next_track_id(conn: &Connection) -> Result<i64> {
+    conn.query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM tracks", [], |row| {
+        row.get(0)
+    })
+    .context("failed to compute next track id")
 }
 
 pub fn list_tracks(conn: &Connection) -> Result<Vec<Track>> {
